@@ -8,7 +8,7 @@
 
 🔮 :octocat: A GitHub Action that loads secrets and configuration from a self-hosted [Grimoire](https://github.com/guibranco/grimoire-api) vault into your workflow, as masked environment variables, step outputs or a dotenv file.
 
-Keep one Grimoire API key in GitHub instead of copying every secret into every repository.
+Keep one Grimoire API key in GitHub instead of copying every secret into every repository, or keep **none at all** with [GitHub OIDC](#github-oidc-no-stored-secret).
 
 ---
 
@@ -49,6 +49,36 @@ Values are the **effective** ones for the application that owns the API key: its
 
 Every secret value is masked in the logs (each line of a multi-line value). The API key is masked too.
 
+### GitHub OIDC (no stored secret)
+
+Instead of an API key, the action can exchange the OIDC token GitHub gives every job for a short-lived Grimoire access token. Give the Grimoire application slug in `application`, leave `api-key` out, and let the job request an OIDC token:
+
+```yml
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write   # lets the action request a GitHub OIDC token
+
+    steps:
+      - name: Load secrets from Grimoire
+        uses: guibranco/github-grimoire-action@v1.1.0   # OIDC needs v1.1.0 or later
+        with:
+          url: ${{ vars.GRIMOIRE_URL }}
+          application: my-app
+          environment: ${{ vars.GRIMOIRE_ENVIRONMENT }}
+          secrets: database-password
+```
+
+On the Grimoire side, add a [trust policy](https://github.com/guibranco/grimoire-api/blob/main/docs/api-reference/management-api.md#trust-policies-github-oidc) to the application: the repository allowed, optionally a ref pattern (`refs/heads/main`, `refs/tags/v*`) and a GitHub environment, plus which Grimoire environments and scopes the issued token gets and how long it lives. Nothing is stored in GitHub, so the URL can even be a plain variable.
+
+- `oidc-audience` (default `grimoire`) must match the instance's `Oidc:GitHub:Audience`. Set the same unique value on both sides (the instance URL, say) so a token minted for one Grimoire can't be replayed against another.
+- Any refusal (no matching policy, wrong audience, unknown application) is the same `401`; Grimoire's audit log records it as `access-token.oidc-exchange`.
+- Fork and Dependabot pull requests get no OIDC token from GitHub; such runs fail with a message asking for `id-token: write`.
+- The issued token is masked and expires on its own. Set `output-token: true` to also get it as the `access-token` output, for later steps that call Grimoire themselves.
+
 ---
 
 ## Inputs
@@ -56,7 +86,10 @@ Every secret value is masked in the logs (each line of a multi-line value). The 
 | Input | Description | Required | Default |
 | --- | --- | --- | --- |
 | `url` | Grimoire API base URL | **Yes** | |
-| `api-key` | Application API key. Store it as a GitHub secret | **Yes** | |
+| `api-key` | Application API key. Store it as a GitHub secret. Either this or `application` | One of the two | |
+| `application` | Application slug, to authenticate with [GitHub OIDC](#github-oidc-no-stored-secret) instead of an API key | One of the two | |
+| `oidc-audience` | Audience of the GitHub OIDC token; must match `Oidc:GitHub:Audience` on the instance | No | `grimoire` |
+| `output-token` | With OIDC, also set the `access-token` output (masked) | No | `false` |
 | `environment` | Grimoire environment slug, e.g. `production` | **Yes** | |
 | `secrets` | Secrets to load, newline or comma separated. `name` or `name=ENV_NAME` | No | `""` |
 | `configurations` | `all`, `none`, or a list of keys. `Prefix:*` matches a section. `key=ENV_NAME` to rename | No | `all` |
@@ -76,6 +109,9 @@ Every secret value is masked in the logs (each line of a multi-line value). The 
 | `loaded` | Number of values loaded |
 | `variables` | JSON array of the variable names loaded (no values) |
 | `missing` | JSON array of the requested names that had no value |
+| `auth-method` | `api-key` or `oidc` |
+| `token-expires-at` | With OIDC, when the issued access token expires (ISO 8601) |
+| `access-token` | With OIDC and `output-token: true`, the issued access token |
 | `<VARIABLE>` | One output per value when `set-outputs` is `true`, e.g. `steps.grimoire.outputs.DATABASE_PASSWORD` |
 
 ---
@@ -154,7 +190,6 @@ A secret that does not exist, or has no active version in the environment (disab
 ## Roadmap
 
 - Load every secret without listing names, once Grimoire has a bulk export endpoint ([grimoire-api#74](https://github.com/guibranco/grimoire-api/issues/74)).
-- Authenticate with GitHub OIDC instead of a stored API key ([grimoire-api#75](https://github.com/guibranco/grimoire-api/issues/75)).
 
 ## Development
 

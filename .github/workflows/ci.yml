@@ -27,6 +27,9 @@ jobs:
   test-action:
     name: GitHub Actions Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # for the GitHub OIDC test below
 
     steps:
       - name: Checkout
@@ -86,6 +89,18 @@ jobs:
           api-key: wrong
           environment: production
 
+      # GitHub withholds OIDC tokens from fork and Dependabot pull requests.
+      - name: Authenticate with a real GitHub OIDC token
+        id: oidc
+        if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        uses: ./
+        with:
+          url: http://127.0.0.1:8089
+          application: my-app
+          environment: production
+          secrets: smtp-password=OIDC_MAIL_PASSWORD
+          configurations: none
+
       - name: Check the results
         env:
           STEPS: ${{ toJSON(steps) }}
@@ -115,6 +130,14 @@ jobs:
           expect 'selected did not export' "${APP_DATABASE__HOST:-unset}" 'unset'
           expect 'dotenv file' "$(cat .fixtures/app.env | tr '\n' ' ')" 'APP_DATABASE__HOST="osasco" APP_DATABASE__PORT="3306" '
           expect 'dotenv permissions' "$(stat -c %a .fixtures/app.env)" '600'
+
+          if [[ "$(step '.oidc.outcome')" != 'skipped' ]]; then
+            expect 'oidc.outcome' "$(step '.oidc.outcome')" 'success'
+            expect 'oidc.auth-method' "$(step '.oidc.outputs["auth-method"]')" 'oidc'
+            expect 'oidc.token-expires-at' "$(step '.oidc.outputs["token-expires-at"]')" '2030-01-01T00:15:00\+00:00'
+            expect 'env OIDC_MAIL_PASSWORD' "$OIDC_MAIL_PASSWORD" 'smtp-secret'
+          fi
+          expect 'all.auth-method' "$(step '.all.outputs["auth-method"]')" 'api-key'
 
           expect 'missing.outcome' "$(step '.missing.outcome')" 'failure'
           expect 'unauthorized.outcome' "$(step '.unauthorized.outcome')" 'failure'

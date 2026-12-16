@@ -176,9 +176,11 @@ class GrimoireClient {
     this.fetch = options.fetch ?? globalThis.fetch;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.userAgent = options.userAgent ?? 'github-grimoire-action';
+    /** How errors name the credential: "API key", or "OIDC-issued access token" after an exchange. */
+    this.credential = options.credential ?? 'API key';
   }
 
-  async request(path) {
+  async request(path, init = {}) {
     const url = `${this.baseUrl}${path}`;
     let lastError;
 
@@ -187,10 +189,17 @@ class GrimoireClient {
         await this.sleep(500 * 2 ** (attempt - 1));
       }
 
+      const headers = { Accept: 'application/json', 'User-Agent': this.userAgent, ...init.headers };
+      if (this.apiKey && !init.anonymous) {
+        headers['X-Api-Key'] = this.apiKey;
+      }
+
       let response;
       try {
         response = await this.fetch(url, {
-          headers: { 'X-Api-Key': this.apiKey, Accept: 'application/json', 'User-Agent': this.userAgent },
+          method: init.method ?? 'GET',
+          headers,
+          body: init.body,
           signal: AbortSignal.timeout(this.timeoutMs),
         });
       } catch (error) {
@@ -209,10 +218,48 @@ class GrimoireClient {
     throw lastError;
   }
 
+  /**
+   * Exchange a GitHub Actions OIDC token for a short-lived Grimoire access token
+   * (POST /consumer/oidc/github), and use it for the following requests.
+   * @returns {Promise<{ token: string, expiresAt: string|null, environments: string[]|null, scopes: string[], policy: string|null }>}
+   */
+  async exchangeGitHubOidc(application, oidcToken) {
+    const response = await this.request('/consumer/oidc/github', {
+      method: 'POST',
+      anonymous: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ application, token: oidcToken }),
+    });
+    if (response.status === 401) {
+      throw new GrimoireError(
+        `Grimoire refused the GitHub OIDC token for application "${application}" (HTTP 401). ` +
+          'Check that the application has a trust policy matching this repository, ref and GitHub environment, ' +
+          "and that oidc-audience matches the instance's Oidc:GitHub:Audience.",
+        401,
+      );
+    }
+    if (response.status === 404) {
+      throw new GrimoireError('GitHub OIDC is disabled on this Grimoire instance, or it is too old to support it (HTTP 404).', 404);
+    }
+    const body = await this.json(response, 'the OIDC exchange');
+    if (typeof body?.token !== 'string' || body.token === '') {
+      throw new GrimoireError('Grimoire returned no access token from the OIDC exchange.', response.status);
+    }
+    this.apiKey = body.token;
+    this.credential = `OIDC-issued access token (trust policy "${body.policy ?? '?'}"; check its environments and scopes)`;
+    return {
+      token: body.token,
+      expiresAt: body.expiresAt ?? null,
+      environments: Array.isArray(body.environments) ? body.environments : null,
+      scopes: Array.isArray(body.scopes) ? body.scopes : [],
+      policy: body.policy ?? null,
+    };
+  }
+
   async json(response, what) {
     if (response.status === 401 || response.status === 403) {
       throw new GrimoireError(
-        `Grimoire rejected the API key while reading ${what} (HTTP ${response.status}).`,
+        `Grimoire rejected the ${this.credential} while reading ${what} (HTTP ${response.status}).`,
         response.status,
       );
     }
@@ -261,10 +308,53 @@ class GrimoireClient {
   }
 }
 
+/**
+ * Request a GitHub Actions OIDC token (JWT) for the given audience, from the URL and bearer token the
+ * runner exposes to jobs with `permissions: id-token: write`.
+ * @param {{ requestUrl?: string, requestToken?: string, audience: string, fetch?: typeof fetch, timeoutMs?: number }} options
+ */
+async function getGitHubOidcToken(options) {
+  const { requestUrl, requestToken, audience } = options;
+  if (!requestUrl || !requestToken) {
+    throw new Error(
+      'No API key was given and GitHub OIDC is not available to this job. Either pass api-key, or add ' +
+        '"permissions: id-token: write" to the job (or workflow) so the action can authenticate with OIDC.',
+    );
+  }
+  const url = new URL(requestUrl);
+  if (audience) {
+    url.searchParams.set('audience', audience);
+  }
+  const doFetch = options.fetch ?? globalThis.fetch;
+  let response;
+  try {
+    response = await doFetch(url.toString(), {
+      headers: { Authorization: `bearer ${requestToken}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(options.timeoutMs ?? 30000),
+    });
+  } catch (error) {
+    throw new Error(`Could not get a GitHub OIDC token: ${error.message}`);
+  }
+  if (!response.ok) {
+    throw new Error(`Could not get a GitHub OIDC token: GitHub returned HTTP ${response.status}.`);
+  }
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (typeof body?.value !== 'string' || body.value === '') {
+    throw new Error('Could not get a GitHub OIDC token: GitHub returned no token.');
+  }
+  return body.value;
+}
+
 module.exports = {
   GrimoireClient,
   GrimoireError,
   dotenvLine,
+  getGitHubOidcToken,
   heredoc,
   isValidEnvName,
   maskCommands,

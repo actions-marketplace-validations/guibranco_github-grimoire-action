@@ -5,6 +5,7 @@ const path = require('node:path');
 const {
   GrimoireClient,
   dotenvLine,
+  getGitHubOidcToken,
   heredoc,
   maskCommands,
   parseMappings,
@@ -63,17 +64,24 @@ async function run(env, out, deps = {}) {
   try {
     const url = input(env, 'url');
     const apiKey = input(env, 'api-key');
+    const application = input(env, 'application');
+    const audience = input(env, 'oidc-audience', 'grimoire');
     const environment = input(env, 'environment');
     if (!url) throw new Error('Input "url" is required.');
-    if (!apiKey) throw new Error('Input "api-key" is required.');
     if (!environment) throw new Error('Input "environment" is required.');
+    if (apiKey && application) {
+      throw new Error('Give either "api-key" or "application" (GitHub OIDC), not both.');
+    }
+    if (!apiKey && !application) {
+      throw new Error('Input "api-key" is required, or "application" to authenticate with GitHub OIDC instead.');
+    }
     if (!/^https?:\/\//i.test(url)) throw new Error(`Input "url" must start with http:// or https://, got "${url}".`);
     if (/^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url)) {
-      warning('The Grimoire URL uses plain HTTP: the API key and secrets travel unencrypted.');
+      warning('The Grimoire URL uses plain HTTP: the credentials and secrets travel unencrypted.');
     }
 
     // Never let the key show up in logs, even if a later error echoes a URL or header.
-    out.write(maskCommands(apiKey));
+    if (apiKey) out.write(maskCommands(apiKey));
 
     const secretMappings = parseMappings(input(env, 'secrets'));
     const configurationSelection = input(env, 'configurations', 'all');
@@ -85,6 +93,8 @@ async function run(env, out, deps = {}) {
     const envFile = input(env, 'env-file');
     const timeoutMs = positiveInt(env, 'timeout', 30) * 1000;
     const retries = positiveInt(env, 'retries', 2);
+    const outputToken = bool(env, 'output-token', false);
+    if (outputToken && apiKey) warning('output-token only applies to GitHub OIDC; ignoring it.');
 
     const client = new GrimoireClient({
       url,
@@ -95,6 +105,34 @@ async function run(env, out, deps = {}) {
       fetch: deps.fetch,
       sleep: deps.sleep,
     });
+
+    const authOutputs = [];
+    if (!apiKey) {
+      const oidcToken = await getGitHubOidcToken({
+        requestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL,
+        requestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+        audience,
+        fetch: deps.fetch,
+        timeoutMs,
+      });
+      out.write(maskCommands(oidcToken));
+      const issued = await client.exchangeGitHubOidc(application, oidcToken);
+      out.write(maskCommands(issued.token));
+      log(
+        `Authenticated to Grimoire application "${application}" with GitHub OIDC ` +
+          `(trust policy "${issued.policy ?? '?'}", token valid until ${issued.expiresAt ?? 'unknown'}).`,
+      );
+      if (issued.environments && !issued.environments.some((e) => e.toLowerCase() === environment.toLowerCase())) {
+        warning(
+          `Trust policy "${issued.policy}" only grants environments ${issued.environments.join(', ')}, not "${environment}".`,
+        );
+      }
+      authOutputs.push(heredoc('auth-method', 'oidc'));
+      authOutputs.push(heredoc('token-expires-at', issued.expiresAt ?? ''));
+      if (outputToken) authOutputs.push(heredoc('access-token', issued.token));
+    } else {
+      authOutputs.push(heredoc('auth-method', 'api-key'));
+    }
 
     const loadConfigurations = !['none', 'false'].includes(configurationSelection.toLowerCase());
     const allConfigurations = loadConfigurations ? await client.getConfigurations() : {};
@@ -150,7 +188,7 @@ async function run(env, out, deps = {}) {
       fs.appendFileSync(env.GITHUB_ENV, [...variables].map(([name, v]) => heredoc(name, v.value)).join(''));
     }
 
-    const outputs = [];
+    const outputs = [...authOutputs];
     if (setOutputs) {
       for (const [name, v] of variables) outputs.push(heredoc(name, v.value));
     }

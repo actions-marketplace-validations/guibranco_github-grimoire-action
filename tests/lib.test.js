@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const {
   GrimoireClient,
   dotenvLine,
+  getGitHubOidcToken,
   heredoc,
   maskCommands,
   parseList,
@@ -13,7 +14,14 @@ const {
   toEnvironmentName,
   variableName,
 } = require('../src/lib');
-const { API_KEY, createFetch } = require('./mock-grimoire');
+const {
+  API_KEY,
+  ID_TOKEN_REQUEST_TOKEN,
+  ID_TOKEN_REQUEST_URL,
+  OIDC_ACCESS_TOKEN,
+  createFetch,
+  fakeJwt,
+} = require('./mock-grimoire');
 
 test('parseList splits on newlines and commas and drops blanks and comments', () => {
   assert.deepEqual(parseList('a, b\n\n  c\n# skip\n'), ['a', 'b', 'c']);
@@ -82,7 +90,7 @@ test('GrimoireClient reads secrets and configurations', async () => {
   assert.equal(await client.getSecret('smtp-password'), 'smtp-secret');
   assert.equal(await client.getSecret('missing'), null);
   assert.equal((await client.getConfigurations())['Database:Host'], 'osasco');
-  assert.equal(fetch.calls[0], 'https://g.example/consumer/secrets/smtp-password?environment=production');
+  assert.equal(fetch.calls[0].url, 'https://g.example/consumer/secrets/smtp-password?environment=production');
 });
 
 test('GrimoireClient reports bad keys and unknown environments', async () => {
@@ -113,4 +121,47 @@ test('GrimoireClient retries network errors and 5xx, then gives up', async () =>
     fetch: async () => { throw new Error('ENOTFOUND'); },
   });
   await assert.rejects(down.getSecret('x'), { status: -1, message: /Could not reach Grimoire/ });
+});
+
+test('getGitHubOidcToken asks the runner for a token with the audience', async () => {
+  const fetch = createFetch();
+  const jwt = await getGitHubOidcToken({
+    requestUrl: ID_TOKEN_REQUEST_URL, requestToken: ID_TOKEN_REQUEST_TOKEN, audience: 'grimoire', fetch,
+  });
+  assert.equal(JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url')).aud, 'grimoire');
+  const url = new URL(fetch.calls[0].url);
+  assert.equal(url.searchParams.get('api-version'), '2.0');
+  assert.equal(url.searchParams.get('audience'), 'grimoire');
+  assert.equal(fetch.calls[0].headers.authorization, `bearer ${ID_TOKEN_REQUEST_TOKEN}`);
+
+  await assert.rejects(getGitHubOidcToken({ audience: 'grimoire', fetch }), /id-token: write/);
+  await assert.rejects(
+    getGitHubOidcToken({ requestUrl: ID_TOKEN_REQUEST_URL, requestToken: 'wrong', audience: 'grimoire', fetch }),
+    /GitHub returned HTTP 401/,
+  );
+});
+
+test('GrimoireClient exchanges an OIDC token and uses the issued token', async () => {
+  const fetch = createFetch();
+  const client = new GrimoireClient({ url: 'https://g', environment: 'production', fetch });
+
+  const issued = await client.exchangeGitHubOidc('my-app', fakeJwt({ aud: 'grimoire' }));
+  assert.equal(issued.token, OIDC_ACCESS_TOKEN);
+  assert.equal(issued.policy, 'ci-main');
+  assert.deepEqual(issued.environments, ['production']);
+  assert.equal(fetch.calls[0].method, 'POST');
+  assert.equal(fetch.calls[0].headers['x-api-key'], undefined);
+  assert.deepEqual(JSON.parse(fetch.calls[0].body).application, 'my-app');
+
+  assert.equal(await client.getSecret('smtp-password'), 'smtp-secret');
+  assert.equal(fetch.calls[1].headers['x-api-key'], OIDC_ACCESS_TOKEN);
+
+  const wrongAudience = new GrimoireClient({ url: 'https://g', environment: 'production', fetch });
+  await assert.rejects(wrongAudience.exchangeGitHubOidc('my-app', fakeJwt({ aud: 'other' })), {
+    status: 401, message: /trust policy matching/,
+  });
+
+  const staging = new GrimoireClient({ url: 'https://g', environment: 'staging', fetch });
+  await staging.exchangeGitHubOidc('my-app', fakeJwt({ aud: 'grimoire' }));
+  await assert.rejects(staging.getConfigurations(), { status: 403, message: /OIDC-issued access token .*ci-main/ });
 });

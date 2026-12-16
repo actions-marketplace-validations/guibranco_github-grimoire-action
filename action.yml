@@ -8,8 +8,28 @@ inputs:
     description: "Base URL of the Grimoire API, for example https://api.grimoire.example.com."
     required: true
   api-key:
-    description: "Grimoire application API key (sent as X-Api-Key). Store it as a GitHub secret."
-    required: true
+    description: >-
+      Grimoire application API key (sent as X-Api-Key). Store it as a GitHub secret.
+      Leave it empty and set application to authenticate with GitHub OIDC instead.
+    required: false
+    default: ""
+  application:
+    description: >-
+      Grimoire application slug, for GitHub OIDC authentication (no stored secret). The job needs
+      "permissions: id-token: write", and the application a trust policy matching this repository.
+      Don't combine with api-key.
+    required: false
+    default: ""
+  oidc-audience:
+    description: "Audience of the GitHub OIDC token; must match the instance's Oidc:GitHub:Audience."
+    required: false
+    default: "grimoire"
+  output-token:
+    description: >-
+      With OIDC, also set the access-token output to the short-lived Grimoire access token (masked),
+      for later steps that call Grimoire themselves.
+    required: false
+    default: "false"
   environment:
     description: "Grimoire environment slug to read, for example production."
     required: true
@@ -62,6 +82,12 @@ inputs:
     required: false
     default: "2"
 outputs:
+  auth-method:
+    description: "How the action authenticated: api-key or oidc."
+  token-expires-at:
+    description: "With OIDC, when the issued Grimoire access token expires (ISO 8601)."
+  access-token:
+    description: "With OIDC and output-token true, the short-lived Grimoire access token."
   loaded:
     description: "Number of values loaded (secrets + configuration entries)."
   variables:
