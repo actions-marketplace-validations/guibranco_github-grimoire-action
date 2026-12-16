@@ -120,6 +120,96 @@ function selectConfigurations(all, selection) {
   return { entries, missing };
 }
 
+/** Configuration value types Grimoire knows. Older servers send none, which means "string". */
+const VALUE_TYPES = ['string', 'multiline', 'array', 'json'];
+
+/** Normalize an item's valueType: missing or unknown (a newer server) → "string". */
+function normalizeValueType(valueType) {
+  const value = String(valueType ?? '').trim().toLowerCase();
+  return VALUE_TYPES.includes(value) ? value : 'string';
+}
+
+const STRUCTURED_MODES = ['raw', 'flatten', 'both'];
+
+/** Validate the "structured" input. */
+function parseStructuredMode(value) {
+  const mode = String(value || 'raw').trim().toLowerCase();
+  if (!STRUCTURED_MODES.includes(mode)) {
+    throw new Error(`Input "structured" must be raw, flatten or both, got "${value}".`);
+  }
+  return mode;
+}
+
+/** Marker for a JSON number, keeping its source text (so 1.50 and 2^64 survive unchanged). */
+class JsonNumber {
+  constructor(text) {
+    this.text = text;
+  }
+}
+
+/**
+ * Parse an "array" or "json" configuration value.
+ * @returns {{ ok: true, value: unknown } | { ok: false, reason: string }}
+ */
+function parseStructuredValue(text, valueType) {
+  let value;
+  try {
+    // context.source (Node 21+) is the number's text as written; older Node falls back to String(number).
+    value = JSON.parse(text, (_key, v, context) =>
+      typeof v === 'number' ? new JsonNumber(context?.source ?? String(v)) : v,
+    );
+  } catch (e) {
+    return { ok: false, reason: `is not valid JSON (${e.message})` };
+  }
+  if (valueType === 'array' && !Array.isArray(value)) {
+    return { ok: false, reason: 'is not a JSON array' };
+  }
+  if (valueType === 'json' && (value === null || typeof value !== 'object' || value instanceof JsonNumber)) {
+    return { ok: false, reason: 'is not a JSON object or array' };
+  }
+  return { ok: true, value };
+}
+
+/**
+ * Flatten a parsed JSON value the way Grimoire.Consumer and .NET configuration do: arrays are indexed
+ * from 0, object members nest, numbers and booleans keep their JSON text, null is an empty string,
+ * and an empty array or object gives nothing.
+ * @returns {{ path: string[], value: string }[]}
+ */
+function flattenStructured(value) {
+  const leaves = [];
+  const walk = (node, path) => {
+    if (Array.isArray(node)) {
+      node.forEach((child, index) => walk(child, [...path, String(index)]));
+    } else if (node instanceof JsonNumber) {
+      leaves.push({ path, value: node.text });
+    } else if (node !== null && typeof node === 'object') {
+      for (const [key, child] of Object.entries(node)) walk(child, [...path, key]);
+    } else {
+      leaves.push({ path, value: node === null ? '' : typeof node === 'string' ? node : JSON.stringify(node) });
+    }
+  };
+  walk(value, []);
+  return leaves;
+}
+
+/** Variable name of a flattened leaf: the entry's variable name, then "__" and each path segment. */
+function flattenedName(baseName, path) {
+  return [baseName, ...path.map(toEnvironmentName)].join('__');
+}
+
+/**
+ * Mask commands for a raw JSON value. Like maskCommands, but skips lines that are only JSON punctuation
+ * ("{", "],"), which would otherwise mask those characters everywhere in the log.
+ */
+function maskJsonCommands(value) {
+  return String(value)
+    .split(/\r?\n/)
+    .filter((line) => !/^[\s{}[\],:]*$/.test(line))
+    .map((line) => `::add-mask::${escapeData(line)}\n`)
+    .join('');
+}
+
 /** Delimiter for multi-line values in GITHUB_ENV / GITHUB_OUTPUT that can't occur in the value. */
 function heredoc(name, value) {
   let delimiter;
@@ -176,9 +266,11 @@ class GrimoireClient {
     this.fetch = options.fetch ?? globalThis.fetch;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.userAgent = options.userAgent ?? 'github-grimoire-action';
+    /** How errors name the credential: "API key", or "OIDC-issued access token" after an exchange. */
+    this.credential = options.credential ?? 'API key';
   }
 
-  async request(path) {
+  async request(path, init = {}) {
     const url = `${this.baseUrl}${path}`;
     let lastError;
 
@@ -187,10 +279,17 @@ class GrimoireClient {
         await this.sleep(500 * 2 ** (attempt - 1));
       }
 
+      const headers = { Accept: 'application/json', 'User-Agent': this.userAgent, ...init.headers };
+      if (this.apiKey && !init.anonymous) {
+        headers['X-Api-Key'] = this.apiKey;
+      }
+
       let response;
       try {
         response = await this.fetch(url, {
-          headers: { 'X-Api-Key': this.apiKey, Accept: 'application/json', 'User-Agent': this.userAgent },
+          method: init.method ?? 'GET',
+          headers,
+          body: init.body,
           signal: AbortSignal.timeout(this.timeoutMs),
         });
       } catch (error) {
@@ -209,10 +308,48 @@ class GrimoireClient {
     throw lastError;
   }
 
+  /**
+   * Exchange a GitHub Actions OIDC token for a short-lived Grimoire access token
+   * (POST /consumer/oidc/github), and use it for the following requests.
+   * @returns {Promise<{ token: string, expiresAt: string|null, environments: string[]|null, scopes: string[], policy: string|null }>}
+   */
+  async exchangeGitHubOidc(application, oidcToken) {
+    const response = await this.request('/consumer/oidc/github', {
+      method: 'POST',
+      anonymous: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ application, token: oidcToken }),
+    });
+    if (response.status === 401) {
+      throw new GrimoireError(
+        `Grimoire refused the GitHub OIDC token for application "${application}" (HTTP 401). ` +
+          'Check that the application has a trust policy matching this repository, ref and GitHub environment, ' +
+          "and that oidc-audience matches the instance's Oidc:GitHub:Audience.",
+        401,
+      );
+    }
+    if (response.status === 404) {
+      throw new GrimoireError('GitHub OIDC is disabled on this Grimoire instance, or it is too old to support it (HTTP 404).', 404);
+    }
+    const body = await this.json(response, 'the OIDC exchange');
+    if (typeof body?.token !== 'string' || body.token === '') {
+      throw new GrimoireError('Grimoire returned no access token from the OIDC exchange.', response.status);
+    }
+    this.apiKey = body.token;
+    this.credential = `OIDC-issued access token (trust policy "${body.policy ?? '?'}"; check its environments and scopes)`;
+    return {
+      token: body.token,
+      expiresAt: body.expiresAt ?? null,
+      environments: Array.isArray(body.environments) ? body.environments : null,
+      scopes: Array.isArray(body.scopes) ? body.scopes : [],
+      policy: body.policy ?? null,
+    };
+  }
+
   async json(response, what) {
     if (response.status === 401 || response.status === 403) {
       throw new GrimoireError(
-        `Grimoire rejected the API key while reading ${what} (HTTP ${response.status}).`,
+        `Grimoire rejected the ${this.credential} while reading ${what} (HTTP ${response.status}).`,
         response.status,
       );
     }
@@ -241,8 +378,17 @@ class GrimoireClient {
     return body.value;
   }
 
-  /** @returns {Promise<Record<string,string>>} effective configuration for the environment */
+  /** @returns {Promise<Record<string,string>>} effective configuration values for the environment */
   async getConfigurations() {
+    const items = await this.getConfigurationItems();
+    return Object.fromEntries(Object.entries(items).map(([key, item]) => [key, item.value]));
+  }
+
+  /**
+   * @returns {Promise<Record<string,{ value: string, valueType: string }>>} effective configuration for the
+   *   environment, with each value's type (string, multiline, array or json; "string" when the server sends none)
+   */
+  async getConfigurationItems() {
     const response = await this.request(`/consumer/configurations?environment=${encodeURIComponent(this.environment)}`);
     if (response.status === 404) {
       throw new GrimoireError(`Environment "${this.environment}" was not found in Grimoire.`, 404);
@@ -254,22 +400,75 @@ class GrimoireClient {
     const result = {};
     for (const item of body.items) {
       if (item && typeof item.key === 'string') {
-        result[item.key] = item.value == null ? '' : String(item.value);
+        result[item.key] = {
+          value: item.value == null ? '' : String(item.value),
+          valueType: normalizeValueType(item.valueType),
+        };
       }
     }
     return result;
   }
 }
 
+/**
+ * Request a GitHub Actions OIDC token (JWT) for the given audience, from the URL and bearer token the
+ * runner exposes to jobs with `permissions: id-token: write`.
+ * @param {{ requestUrl?: string, requestToken?: string, audience: string, fetch?: typeof fetch, timeoutMs?: number }} options
+ */
+async function getGitHubOidcToken(options) {
+  const { requestUrl, requestToken, audience } = options;
+  if (!requestUrl || !requestToken) {
+    throw new Error(
+      'No API key was given and GitHub OIDC is not available to this job. Either pass api-key, or add ' +
+        '"permissions: id-token: write" to the job (or workflow) so the action can authenticate with OIDC.',
+    );
+  }
+  const url = new URL(requestUrl);
+  if (audience) {
+    url.searchParams.set('audience', audience);
+  }
+  const doFetch = options.fetch ?? globalThis.fetch;
+  let response;
+  try {
+    response = await doFetch(url.toString(), {
+      headers: { Authorization: `bearer ${requestToken}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(options.timeoutMs ?? 30000),
+    });
+  } catch (error) {
+    throw new Error(`Could not get a GitHub OIDC token: ${error.message}`);
+  }
+  if (!response.ok) {
+    throw new Error(`Could not get a GitHub OIDC token: GitHub returned HTTP ${response.status}.`);
+  }
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (typeof body?.value !== 'string' || body.value === '') {
+    throw new Error('Could not get a GitHub OIDC token: GitHub returned no token.');
+  }
+  return body.value;
+}
+
 module.exports = {
   GrimoireClient,
   GrimoireError,
+  VALUE_TYPES,
   dotenvLine,
+  flattenStructured,
+  flattenedName,
+  getGitHubOidcToken,
   heredoc,
   isValidEnvName,
   maskCommands,
+  maskJsonCommands,
+  normalizeValueType,
   parseList,
   parseMappings,
+  parseStructuredMode,
+  parseStructuredValue,
   selectConfigurations,
   toEnvironmentName,
   variableName,

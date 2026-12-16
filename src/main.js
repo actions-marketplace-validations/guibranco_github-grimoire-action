@@ -5,9 +5,15 @@ const path = require('node:path');
 const {
   GrimoireClient,
   dotenvLine,
+  flattenStructured,
+  flattenedName,
+  getGitHubOidcToken,
   heredoc,
   maskCommands,
+  maskJsonCommands,
   parseMappings,
+  parseStructuredMode,
+  parseStructuredValue,
   selectConfigurations,
   variableName,
 } = require('./lib');
@@ -63,21 +69,29 @@ async function run(env, out, deps = {}) {
   try {
     const url = input(env, 'url');
     const apiKey = input(env, 'api-key');
+    const application = input(env, 'application');
+    const audience = input(env, 'oidc-audience', 'grimoire');
     const environment = input(env, 'environment');
     if (!url) throw new Error('Input "url" is required.');
-    if (!apiKey) throw new Error('Input "api-key" is required.');
     if (!environment) throw new Error('Input "environment" is required.');
+    if (apiKey && application) {
+      throw new Error('Give either "api-key" or "application" (GitHub OIDC), not both.');
+    }
+    if (!apiKey && !application) {
+      throw new Error('Input "api-key" is required, or "application" to authenticate with GitHub OIDC instead.');
+    }
     if (!/^https?:\/\//i.test(url)) throw new Error(`Input "url" must start with http:// or https://, got "${url}".`);
     if (/^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url)) {
-      warning('The Grimoire URL uses plain HTTP: the API key and secrets travel unencrypted.');
+      warning('The Grimoire URL uses plain HTTP: the credentials and secrets travel unencrypted.');
     }
 
     // Never let the key show up in logs, even if a later error echoes a URL or header.
-    out.write(maskCommands(apiKey));
+    if (apiKey) out.write(maskCommands(apiKey));
 
     const secretMappings = parseMappings(input(env, 'secrets'));
     const configurationSelection = input(env, 'configurations', 'all');
     const prefix = input(env, 'prefix');
+    const structured = parseStructuredMode(input(env, 'structured', 'raw'));
     const exportEnv = bool(env, 'export-env', true);
     const setOutputs = bool(env, 'set-outputs', true);
     const maskConfigurations = bool(env, 'mask-configurations', false);
@@ -85,6 +99,8 @@ async function run(env, out, deps = {}) {
     const envFile = input(env, 'env-file');
     const timeoutMs = positiveInt(env, 'timeout', 30) * 1000;
     const retries = positiveInt(env, 'retries', 2);
+    const outputToken = bool(env, 'output-token', false);
+    if (outputToken && apiKey) warning('output-token only applies to GitHub OIDC; ignoring it.');
 
     const client = new GrimoireClient({
       url,
@@ -96,21 +112,89 @@ async function run(env, out, deps = {}) {
       sleep: deps.sleep,
     });
 
+    const authOutputs = [];
+    if (!apiKey) {
+      const oidcToken = await getGitHubOidcToken({
+        requestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL,
+        requestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+        audience,
+        fetch: deps.fetch,
+        timeoutMs,
+      });
+      out.write(maskCommands(oidcToken));
+      const issued = await client.exchangeGitHubOidc(application, oidcToken);
+      out.write(maskCommands(issued.token));
+      log(
+        `Authenticated to Grimoire application "${application}" with GitHub OIDC ` +
+          `(trust policy "${issued.policy ?? '?'}", token valid until ${issued.expiresAt ?? 'unknown'}).`,
+      );
+      if (issued.environments && !issued.environments.some((e) => e.toLowerCase() === environment.toLowerCase())) {
+        warning(
+          `Trust policy "${issued.policy}" only grants environments ${issued.environments.join(', ')}, not "${environment}".`,
+        );
+      }
+      authOutputs.push(heredoc('auth-method', 'oidc'));
+      authOutputs.push(heredoc('token-expires-at', issued.expiresAt ?? ''));
+      if (outputToken) authOutputs.push(heredoc('access-token', issued.token));
+    } else {
+      authOutputs.push(heredoc('auth-method', 'api-key'));
+    }
+
     const loadConfigurations = !['none', 'false'].includes(configurationSelection.toLowerCase());
-    const allConfigurations = loadConfigurations ? await client.getConfigurations() : {};
+    const configurationItems = loadConfigurations ? await client.getConfigurationItems() : {};
+    const allConfigurations = Object.fromEntries(Object.entries(configurationItems).map(([k, item]) => [k, item.value]));
+    // Selection works on Grimoire keys; array and JSON values are flattened only afterwards.
     const { entries: configEntries, missing } = selectConfigurations(allConfigurations, configurationSelection);
 
     const secretValues = await mapLimit(secretMappings, 5, (mapping) => client.getSecret(mapping.name));
 
-    /** @type {Map<string, {source: string, name: string, value: string, secret: boolean}>} */
+    /** @type {Map<string, {source: string, name: string, value: string, type: string, secret: boolean}>} */
     const variables = new Map();
+    /** Mask commands for configuration values, used when mask-configurations is true. */
+    const configurationMasks = [];
+
+    const addConfiguration = (name, variable) => {
+      if (variables.has(name)) {
+        warning(`Configuration keys "${variables.get(name).name}" and "${variable.name}" both map to ${name}; using "${variable.name}".`);
+      }
+      variables.set(name, variable);
+    };
 
     for (const entry of configEntries) {
       const name = variableName(entry.key, entry.envName, prefix);
-      if (variables.has(name)) {
-        warning(`Configuration keys "${variables.get(name).name}" and "${entry.key}" both map to ${name}; using "${entry.key}".`);
+      const valueType = configurationItems[entry.key]?.valueType ?? 'string';
+      const base = { source: 'configuration', name: entry.key, secret: false };
+
+      if (valueType !== 'array' && valueType !== 'json') {
+        addConfiguration(name, { ...base, value: entry.value, type: valueType });
+        configurationMasks.push(maskCommands(entry.value));
+        continue;
       }
-      variables.set(name, { source: 'configuration', name: entry.key, value: entry.value, secret: false });
+
+      const parsed = parseStructuredValue(entry.value, valueType);
+      if (!parsed.ok) {
+        warning(`Configuration key "${entry.key}" has type ${valueType} but its value ${parsed.reason}; exporting it as a plain string.`);
+        addConfiguration(name, { ...base, value: entry.value, type: 'string' });
+        configurationMasks.push(maskCommands(entry.value));
+        continue;
+      }
+
+      // The raw JSON is masked even when only the flattened values are exported.
+      configurationMasks.push(maskJsonCommands(entry.value));
+      if (structured !== 'flatten') {
+        addConfiguration(name, { ...base, value: entry.value, type: valueType });
+      }
+      for (const leaf of flattenStructured(parsed.value)) {
+        configurationMasks.push(maskCommands(leaf.value));
+        if (structured !== 'raw') {
+          addConfiguration(flattenedName(name, leaf.path), {
+            ...base,
+            name: [entry.key, ...leaf.path].join(':'),
+            value: leaf.value,
+            type: 'string',
+          });
+        }
+      }
     }
 
     secretMappings.forEach((mapping, index) => {
@@ -127,14 +211,17 @@ async function run(env, out, deps = {}) {
       if (existing) {
         warning(`Secret "${mapping.name}" and configuration key "${existing.name}" both map to ${name}; the secret wins.`);
       }
-      variables.set(name, { source: 'secret', name: mapping.name, value, secret: true });
+      variables.set(name, { source: 'secret', name: mapping.name, value, type: 'string', secret: true });
     });
 
     // Mask before anything else can print a value.
     for (const variable of variables.values()) {
-      if (variable.secret || maskConfigurations) {
+      if (variable.secret) {
         out.write(maskCommands(variable.value));
       }
+    }
+    if (maskConfigurations) {
+      out.write(configurationMasks.join(''));
     }
 
     if (missing.length > 0) {
@@ -150,13 +237,14 @@ async function run(env, out, deps = {}) {
       fs.appendFileSync(env.GITHUB_ENV, [...variables].map(([name, v]) => heredoc(name, v.value)).join(''));
     }
 
-    const outputs = [];
+    const outputs = [...authOutputs];
     if (setOutputs) {
       for (const [name, v] of variables) outputs.push(heredoc(name, v.value));
     }
     outputs.push(heredoc('loaded', String(variables.size)));
     outputs.push(heredoc('variables', JSON.stringify([...variables.keys()])));
     outputs.push(heredoc('missing', JSON.stringify(missing)));
+    outputs.push(heredoc('types', JSON.stringify(Object.fromEntries([...variables].map(([name, v]) => [name, v.type])))));
     if (env.GITHUB_OUTPUT) {
       fs.appendFileSync(env.GITHUB_OUTPUT, outputs.join(''));
     }
@@ -176,12 +264,14 @@ async function run(env, out, deps = {}) {
     }
 
     if (env.GITHUB_STEP_SUMMARY) {
-      const rows = [...variables].map(([name, v]) => `| \`${name}\` | ${v.source} | \`${v.name.replace(/\|/g, '\\|')}\` |`);
+      const rows = [...variables].map(
+        ([name, v]) => `| \`${name}\` | ${v.source} | \`${v.name.replace(/\|/g, '\\|')}\` | ${v.type} |`,
+      );
       const summary = [
         `### 🔮 Grimoire: ${variables.size} value(s) loaded from \`${environment}\``,
         '',
-        '| Variable | Source | Grimoire name |',
-        '| --- | --- | --- |',
+        '| Variable | Source | Grimoire name | Type |',
+        '| --- | --- | --- | --- |',
         ...rows,
         '',
         missing.length > 0 ? `⚠️ Missing: ${missing.map((m) => `\`${m}\``).join(', ')}\n` : '',
