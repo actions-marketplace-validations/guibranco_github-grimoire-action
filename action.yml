@@ -51,6 +51,12 @@ inputs:
     description: "Prefix added to every generated variable name (not to names given with =ENV_NAME)."
     required: false
     default: ""
+  structured:
+    description: >-
+      How configuration values of type array or json are exported: raw (default, the JSON text, for fromJSON),
+      flatten (one variable per value, named the way .NET reads them: ALLOWEDIPS__0, SMTP__HOST) or both.
+    required: false
+    default: "raw"
   export-env:
     description: "Export the values as environment variables for the following steps of the job."
     required: false
@@ -94,6 +100,10 @@ outputs:
     description: "JSON array of the variable names that were loaded, without values."
   missing:
     description: "JSON array of requested secrets or configuration keys that had no value."
+  types:
+    description: >-
+      JSON object of variable name to value type (string, multiline, array or json), so later steps know
+      which values to parse with fromJSON. Secrets and flattened values are string.
 runs:
   using: "node24"
   main: "src/main.js"

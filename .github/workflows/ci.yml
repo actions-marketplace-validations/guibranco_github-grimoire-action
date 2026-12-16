@@ -69,6 +69,19 @@ jobs:
           set-outputs: false
           env-file: .fixtures/app.env
 
+      - name: Load array and JSON configuration (value types), raw and flattened
+        id: structured
+        uses: ./
+        with:
+          url: http://127.0.0.1:8089
+          api-key: grm_test_key
+          environment: structured
+          configurations: |
+            AllowedIps
+            Network:AllowedIps=IPS
+            Smtp
+          structured: both
+
       - name: Ask for a secret that does not exist (expected to fail)
         id: missing
         continue-on-error: true
@@ -130,6 +143,16 @@ jobs:
           expect 'selected did not export' "${APP_DATABASE__HOST:-unset}" 'unset'
           expect 'dotenv file' "$(cat .fixtures/app.env | tr '\n' ' ')" 'APP_DATABASE__HOST="osasco" APP_DATABASE__PORT="3306" '
           expect 'dotenv permissions' "$(stat -c %a .fixtures/app.env)" '600'
+
+          expect 'structured.outcome' "$(step '.structured.outcome')" 'success'
+          expect 'env ALLOWEDIPS (raw JSON)' "$ALLOWEDIPS" '\["10\.0\.0\.1","10\.0\.0\.2"\]'
+          expect 'env ALLOWEDIPS__1 (flattened)' "$ALLOWEDIPS__1" '10\.0\.0\.2'
+          expect 'env IPS__0 (renamed, flattened)' "$IPS__0" '192\.168\.0\.1'
+          expect 'env SMTP__PORT' "$SMTP__PORT" '587'
+          expect 'env SMTP__TAGS__1' "$SMTP__TAGS__1" 'b'
+          expect 'fromJSON on the raw output' '${{ fromJSON(steps.structured.outputs.ALLOWEDIPS)[1] }}' '10\.0\.0\.2'
+          expect 'types.ALLOWEDIPS' "$(step '.structured.outputs.types | fromjson | .ALLOWEDIPS')" 'array'
+          expect 'types.SMTP' "$(step '.structured.outputs.types | fromjson | .SMTP')" 'json'
 
           if [[ "$(step '.oidc.outcome')" != 'skipped' ]]; then
             expect 'oidc.outcome' "$(step '.oidc.outcome')" 'success'

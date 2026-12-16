@@ -120,6 +120,96 @@ function selectConfigurations(all, selection) {
   return { entries, missing };
 }
 
+/** Configuration value types Grimoire knows. Older servers send none, which means "string". */
+const VALUE_TYPES = ['string', 'multiline', 'array', 'json'];
+
+/** Normalize an item's valueType: missing or unknown (a newer server) → "string". */
+function normalizeValueType(valueType) {
+  const value = String(valueType ?? '').trim().toLowerCase();
+  return VALUE_TYPES.includes(value) ? value : 'string';
+}
+
+const STRUCTURED_MODES = ['raw', 'flatten', 'both'];
+
+/** Validate the "structured" input. */
+function parseStructuredMode(value) {
+  const mode = String(value || 'raw').trim().toLowerCase();
+  if (!STRUCTURED_MODES.includes(mode)) {
+    throw new Error(`Input "structured" must be raw, flatten or both, got "${value}".`);
+  }
+  return mode;
+}
+
+/** Marker for a JSON number, keeping its source text (so 1.50 and 2^64 survive unchanged). */
+class JsonNumber {
+  constructor(text) {
+    this.text = text;
+  }
+}
+
+/**
+ * Parse an "array" or "json" configuration value.
+ * @returns {{ ok: true, value: unknown } | { ok: false, reason: string }}
+ */
+function parseStructuredValue(text, valueType) {
+  let value;
+  try {
+    // context.source (Node 21+) is the number's text as written; older Node falls back to String(number).
+    value = JSON.parse(text, (_key, v, context) =>
+      typeof v === 'number' ? new JsonNumber(context?.source ?? String(v)) : v,
+    );
+  } catch (e) {
+    return { ok: false, reason: `is not valid JSON (${e.message})` };
+  }
+  if (valueType === 'array' && !Array.isArray(value)) {
+    return { ok: false, reason: 'is not a JSON array' };
+  }
+  if (valueType === 'json' && (value === null || typeof value !== 'object' || value instanceof JsonNumber)) {
+    return { ok: false, reason: 'is not a JSON object or array' };
+  }
+  return { ok: true, value };
+}
+
+/**
+ * Flatten a parsed JSON value the way Grimoire.Consumer and .NET configuration do: arrays are indexed
+ * from 0, object members nest, numbers and booleans keep their JSON text, null is an empty string,
+ * and an empty array or object gives nothing.
+ * @returns {{ path: string[], value: string }[]}
+ */
+function flattenStructured(value) {
+  const leaves = [];
+  const walk = (node, path) => {
+    if (Array.isArray(node)) {
+      node.forEach((child, index) => walk(child, [...path, String(index)]));
+    } else if (node instanceof JsonNumber) {
+      leaves.push({ path, value: node.text });
+    } else if (node !== null && typeof node === 'object') {
+      for (const [key, child] of Object.entries(node)) walk(child, [...path, key]);
+    } else {
+      leaves.push({ path, value: node === null ? '' : typeof node === 'string' ? node : JSON.stringify(node) });
+    }
+  };
+  walk(value, []);
+  return leaves;
+}
+
+/** Variable name of a flattened leaf: the entry's variable name, then "__" and each path segment. */
+function flattenedName(baseName, path) {
+  return [baseName, ...path.map(toEnvironmentName)].join('__');
+}
+
+/**
+ * Mask commands for a raw JSON value. Like maskCommands, but skips lines that are only JSON punctuation
+ * ("{", "],"), which would otherwise mask those characters everywhere in the log.
+ */
+function maskJsonCommands(value) {
+  return String(value)
+    .split(/\r?\n/)
+    .filter((line) => !/^[\s{}[\],:]*$/.test(line))
+    .map((line) => `::add-mask::${escapeData(line)}\n`)
+    .join('');
+}
+
 /** Delimiter for multi-line values in GITHUB_ENV / GITHUB_OUTPUT that can't occur in the value. */
 function heredoc(name, value) {
   let delimiter;
@@ -288,8 +378,17 @@ class GrimoireClient {
     return body.value;
   }
 
-  /** @returns {Promise<Record<string,string>>} effective configuration for the environment */
+  /** @returns {Promise<Record<string,string>>} effective configuration values for the environment */
   async getConfigurations() {
+    const items = await this.getConfigurationItems();
+    return Object.fromEntries(Object.entries(items).map(([key, item]) => [key, item.value]));
+  }
+
+  /**
+   * @returns {Promise<Record<string,{ value: string, valueType: string }>>} effective configuration for the
+   *   environment, with each value's type (string, multiline, array or json; "string" when the server sends none)
+   */
+  async getConfigurationItems() {
     const response = await this.request(`/consumer/configurations?environment=${encodeURIComponent(this.environment)}`);
     if (response.status === 404) {
       throw new GrimoireError(`Environment "${this.environment}" was not found in Grimoire.`, 404);
@@ -301,7 +400,10 @@ class GrimoireClient {
     const result = {};
     for (const item of body.items) {
       if (item && typeof item.key === 'string') {
-        result[item.key] = item.value == null ? '' : String(item.value);
+        result[item.key] = {
+          value: item.value == null ? '' : String(item.value),
+          valueType: normalizeValueType(item.valueType),
+        };
       }
     }
     return result;
@@ -353,13 +455,20 @@ async function getGitHubOidcToken(options) {
 module.exports = {
   GrimoireClient,
   GrimoireError,
+  VALUE_TYPES,
   dotenvLine,
+  flattenStructured,
+  flattenedName,
   getGitHubOidcToken,
   heredoc,
   isValidEnvName,
   maskCommands,
+  maskJsonCommands,
+  normalizeValueType,
   parseList,
   parseMappings,
+  parseStructuredMode,
+  parseStructuredValue,
   selectConfigurations,
   toEnvironmentName,
   variableName,

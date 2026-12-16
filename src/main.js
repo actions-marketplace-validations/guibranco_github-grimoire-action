@@ -5,10 +5,15 @@ const path = require('node:path');
 const {
   GrimoireClient,
   dotenvLine,
+  flattenStructured,
+  flattenedName,
   getGitHubOidcToken,
   heredoc,
   maskCommands,
+  maskJsonCommands,
   parseMappings,
+  parseStructuredMode,
+  parseStructuredValue,
   selectConfigurations,
   variableName,
 } = require('./lib');
@@ -86,6 +91,7 @@ async function run(env, out, deps = {}) {
     const secretMappings = parseMappings(input(env, 'secrets'));
     const configurationSelection = input(env, 'configurations', 'all');
     const prefix = input(env, 'prefix');
+    const structured = parseStructuredMode(input(env, 'structured', 'raw'));
     const exportEnv = bool(env, 'export-env', true);
     const setOutputs = bool(env, 'set-outputs', true);
     const maskConfigurations = bool(env, 'mask-configurations', false);
@@ -135,20 +141,60 @@ async function run(env, out, deps = {}) {
     }
 
     const loadConfigurations = !['none', 'false'].includes(configurationSelection.toLowerCase());
-    const allConfigurations = loadConfigurations ? await client.getConfigurations() : {};
+    const configurationItems = loadConfigurations ? await client.getConfigurationItems() : {};
+    const allConfigurations = Object.fromEntries(Object.entries(configurationItems).map(([k, item]) => [k, item.value]));
+    // Selection works on Grimoire keys; array and JSON values are flattened only afterwards.
     const { entries: configEntries, missing } = selectConfigurations(allConfigurations, configurationSelection);
 
     const secretValues = await mapLimit(secretMappings, 5, (mapping) => client.getSecret(mapping.name));
 
-    /** @type {Map<string, {source: string, name: string, value: string, secret: boolean}>} */
+    /** @type {Map<string, {source: string, name: string, value: string, type: string, secret: boolean}>} */
     const variables = new Map();
+    /** Mask commands for configuration values, used when mask-configurations is true. */
+    const configurationMasks = [];
+
+    const addConfiguration = (name, variable) => {
+      if (variables.has(name)) {
+        warning(`Configuration keys "${variables.get(name).name}" and "${variable.name}" both map to ${name}; using "${variable.name}".`);
+      }
+      variables.set(name, variable);
+    };
 
     for (const entry of configEntries) {
       const name = variableName(entry.key, entry.envName, prefix);
-      if (variables.has(name)) {
-        warning(`Configuration keys "${variables.get(name).name}" and "${entry.key}" both map to ${name}; using "${entry.key}".`);
+      const valueType = configurationItems[entry.key]?.valueType ?? 'string';
+      const base = { source: 'configuration', name: entry.key, secret: false };
+
+      if (valueType !== 'array' && valueType !== 'json') {
+        addConfiguration(name, { ...base, value: entry.value, type: valueType });
+        configurationMasks.push(maskCommands(entry.value));
+        continue;
       }
-      variables.set(name, { source: 'configuration', name: entry.key, value: entry.value, secret: false });
+
+      const parsed = parseStructuredValue(entry.value, valueType);
+      if (!parsed.ok) {
+        warning(`Configuration key "${entry.key}" has type ${valueType} but its value ${parsed.reason}; exporting it as a plain string.`);
+        addConfiguration(name, { ...base, value: entry.value, type: 'string' });
+        configurationMasks.push(maskCommands(entry.value));
+        continue;
+      }
+
+      // The raw JSON is masked even when only the flattened values are exported.
+      configurationMasks.push(maskJsonCommands(entry.value));
+      if (structured !== 'flatten') {
+        addConfiguration(name, { ...base, value: entry.value, type: valueType });
+      }
+      for (const leaf of flattenStructured(parsed.value)) {
+        configurationMasks.push(maskCommands(leaf.value));
+        if (structured !== 'raw') {
+          addConfiguration(flattenedName(name, leaf.path), {
+            ...base,
+            name: [entry.key, ...leaf.path].join(':'),
+            value: leaf.value,
+            type: 'string',
+          });
+        }
+      }
     }
 
     secretMappings.forEach((mapping, index) => {
@@ -165,14 +211,17 @@ async function run(env, out, deps = {}) {
       if (existing) {
         warning(`Secret "${mapping.name}" and configuration key "${existing.name}" both map to ${name}; the secret wins.`);
       }
-      variables.set(name, { source: 'secret', name: mapping.name, value, secret: true });
+      variables.set(name, { source: 'secret', name: mapping.name, value, type: 'string', secret: true });
     });
 
     // Mask before anything else can print a value.
     for (const variable of variables.values()) {
-      if (variable.secret || maskConfigurations) {
+      if (variable.secret) {
         out.write(maskCommands(variable.value));
       }
+    }
+    if (maskConfigurations) {
+      out.write(configurationMasks.join(''));
     }
 
     if (missing.length > 0) {
@@ -195,6 +244,7 @@ async function run(env, out, deps = {}) {
     outputs.push(heredoc('loaded', String(variables.size)));
     outputs.push(heredoc('variables', JSON.stringify([...variables.keys()])));
     outputs.push(heredoc('missing', JSON.stringify(missing)));
+    outputs.push(heredoc('types', JSON.stringify(Object.fromEntries([...variables].map(([name, v]) => [name, v.type])))));
     if (env.GITHUB_OUTPUT) {
       fs.appendFileSync(env.GITHUB_OUTPUT, outputs.join(''));
     }
@@ -214,12 +264,14 @@ async function run(env, out, deps = {}) {
     }
 
     if (env.GITHUB_STEP_SUMMARY) {
-      const rows = [...variables].map(([name, v]) => `| \`${name}\` | ${v.source} | \`${v.name.replace(/\|/g, '\\|')}\` |`);
+      const rows = [...variables].map(
+        ([name, v]) => `| \`${name}\` | ${v.source} | \`${v.name.replace(/\|/g, '\\|')}\` | ${v.type} |`,
+      );
       const summary = [
         `### 🔮 Grimoire: ${variables.size} value(s) loaded from \`${environment}\``,
         '',
-        '| Variable | Source | Grimoire name |',
-        '| --- | --- | --- |',
+        '| Variable | Source | Grimoire name | Type |',
+        '| --- | --- | --- | --- |',
         ...rows,
         '',
         missing.length > 0 ? `⚠️ Missing: ${missing.map((m) => `\`${m}\``).join(', ')}\n` : '',

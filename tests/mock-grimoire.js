@@ -47,6 +47,26 @@ const DATA = {
     secrets: {},
     configurations: { 'Feature:DarkMode': 'false' },
   },
+  // Configuration value types (string, multiline, array, json). A plain string means no valueType,
+  // as older Grimoire servers send.
+  structured: {
+    secrets: {},
+    configurations: {
+      AllowedIps: { value: '["10.0.0.1","10.0.0.2"]', valueType: 'array' },
+      'Network:AllowedIps': { value: '["192.168.0.1"]', valueType: 'array' },
+      Smtp: {
+        value: '{\n  "Host": "mail.example",\n  "Port": 587,\n  "Tls": true,\n  "Ratio": 1.50,\n  "Backup": null,\n  "Tags": ["a", "b"],\n  "Empty": {}\n}',
+        valueType: 'json',
+      },
+      'Smtp:Legacy': 'plain',
+      Banner: { value: 'line one\nline two', valueType: 'multiline' },
+      EmptyList: { value: '[]', valueType: 'array' },
+      Broken: { value: '[not json', valueType: 'array' },
+      NotAnArray: { value: '{"a":1}', valueType: 'array' },
+      Title: { value: 'Grimoire', valueType: 'string' },
+      Future: { value: 'x', valueType: 'yaml' },
+    },
+  },
 };
 
 /** @returns {{ status: number, body: unknown }} */
@@ -94,9 +114,9 @@ function handle(method, rawUrl, headers, rawBody) {
     return {
       status: 200,
       body: {
-        items: Object.entries(environment.configurations).map(([k, value]) => ({
+        items: Object.entries(environment.configurations).map(([k, entry]) => ({
           key: k,
-          value,
+          ...(typeof entry === 'string' ? { value: entry } : entry),
           label: url.searchParams.get('environment'),
         })),
       },

@@ -66,6 +66,8 @@ test('loads secrets and all configuration into env and outputs', async () => {
   assert.equal(outputs.loaded, '6');
   assert.deepEqual(JSON.parse(outputs.missing), []);
   assert.ok(JSON.parse(outputs.variables).includes('DATABASE_PASSWORD'));
+  assert.equal(JSON.parse(outputs.types).DATABASE_PASSWORD, 'string');
+  assert.equal(JSON.parse(outputs.types).DATABASE__HOST, 'string');
 
   // Secrets (each line) and the API key are masked; configuration is not by default.
   assert.match(ctx.log(), /::add-mask::grm_test_key/);
@@ -89,7 +91,7 @@ test('selected configuration, prefix, masked configuration and no outputs', asyn
 
   assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
   assert.deepEqual(Object.keys(ctx.parse('GITHUB_ENV')), ['APP_DATABASE__HOST', 'APP_DATABASE__PORT']);
-  assert.deepEqual(Object.keys(ctx.parse('GITHUB_OUTPUT')), ['auth-method', 'loaded', 'variables', 'missing']);
+  assert.deepEqual(Object.keys(ctx.parse('GITHUB_OUTPUT')), ['auth-method', 'loaded', 'variables', 'missing', 'types']);
   assert.match(ctx.log(), /::add-mask::osasco/);
 });
 
@@ -218,4 +220,126 @@ test('OIDC: input validation and missing id-token permission', async () => {
   const apiKey = setup({ configurations: 'none' });
   assert.equal(await run(apiKey.env, apiKey.out, { fetch: createFetch() }), 0);
   assert.equal(apiKey.parse('GITHUB_OUTPUT')['auth-method'], 'api-key');
+});
+
+test('structured raw (default): array and JSON values are exported as JSON text', async () => {
+  const ctx = setup({ environment: 'structured' });
+
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
+  const exported = ctx.parse('GITHUB_ENV');
+  assert.deepEqual(JSON.parse(exported.ALLOWEDIPS), ['10.0.0.1', '10.0.0.2']);
+  assert.deepEqual(JSON.parse(exported.NETWORK__ALLOWEDIPS), ['192.168.0.1']);
+  assert.equal(JSON.parse(exported.SMTP).Host, 'mail.example');
+  assert.equal(exported.SMTP__LEGACY, 'plain');
+  assert.equal(exported.BANNER, 'line one\nline two');
+  assert.equal(exported.EMPTYLIST, '[]');
+  assert.equal(exported.ALLOWEDIPS__0, undefined);
+
+  // Invalid values fall back to the raw string, with a warning.
+  assert.equal(exported.BROKEN, '[not json');
+  assert.match(ctx.log(), /::warning::Configuration key "Broken" has type array but its value is not valid JSON/);
+  assert.equal(exported.NOTANARRAY, '{"a":1}');
+  assert.match(ctx.log(), /::warning::Configuration key "NotAnArray" has type array but its value is not a JSON array/);
+
+  const outputs = ctx.parse('GITHUB_OUTPUT');
+  assert.deepEqual(JSON.parse(outputs.ALLOWEDIPS), ['10.0.0.1', '10.0.0.2']);
+  assert.deepEqual(JSON.parse(outputs.types), {
+    ALLOWEDIPS: 'array',
+    NETWORK__ALLOWEDIPS: 'array',
+    SMTP: 'json',
+    SMTP__LEGACY: 'string',
+    BANNER: 'multiline',
+    EMPTYLIST: 'array',
+    BROKEN: 'string',
+    NOTANARRAY: 'string',
+    TITLE: 'string',
+    FUTURE: 'string',
+  });
+  assert.match(ctx.read('GITHUB_STEP_SUMMARY'), /\| `ALLOWEDIPS` \| configuration \| `AllowedIps` \| array \|/);
+});
+
+test('structured flatten: .NET names, with prefix and =ENV_NAME renames', async () => {
+  const ctx = setup({
+    environment: 'structured',
+    structured: 'flatten',
+    prefix: 'APP_',
+    configurations: 'AllowedIps\nNetwork:AllowedIps=IPS\nSmtp\nEmptyList\nBroken',
+    'env-file': 'app.env',
+  });
+
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
+  assert.deepEqual(ctx.parse('GITHUB_ENV'), {
+    APP_ALLOWEDIPS__0: '10.0.0.1',
+    APP_ALLOWEDIPS__1: '10.0.0.2',
+    IPS__0: '192.168.0.1',
+    APP_SMTP__HOST: 'mail.example',
+    APP_SMTP__PORT: '587',
+    APP_SMTP__TLS: 'true',
+    APP_SMTP__RATIO: '1.50',
+    APP_SMTP__BACKUP: '',
+    APP_SMTP__TAGS__0: 'a',
+    APP_SMTP__TAGS__1: 'b',
+    APP_BROKEN: '[not json',
+  });
+
+  const outputs = ctx.parse('GITHUB_OUTPUT');
+  assert.equal(outputs.IPS__0, '192.168.0.1');
+  assert.equal(outputs.loaded, '11');
+  assert.equal(JSON.parse(outputs.types).APP_SMTP__PORT, 'string');
+  assert.deepEqual(JSON.parse(outputs.missing), []);
+  assert.match(fs.readFileSync(path.join(ctx.dir, 'app.env'), 'utf8'), /^APP_SMTP__HOST="mail.example"$/m);
+  assert.match(ctx.log(), /APP_SMTP__TAGS__1 ← configuration "Smtp:Tags:1"/);
+});
+
+test('structured both: raw JSON and flattened values', async () => {
+  const ctx = setup({ environment: 'structured', structured: 'both', configurations: 'AllowedIps' });
+
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
+  assert.deepEqual(ctx.parse('GITHUB_ENV'), {
+    ALLOWEDIPS: '["10.0.0.1","10.0.0.2"]',
+    ALLOWEDIPS__0: '10.0.0.1',
+    ALLOWEDIPS__1: '10.0.0.2',
+  });
+  assert.deepEqual(JSON.parse(ctx.parse('GITHUB_OUTPUT').types), {
+    ALLOWEDIPS: 'array',
+    ALLOWEDIPS__0: 'string',
+    ALLOWEDIPS__1: 'string',
+  });
+});
+
+test('structured: selection works on Grimoire keys, not on keys inside a JSON value', async () => {
+  const ctx = setup({ environment: 'structured', structured: 'flatten', configurations: 'Smtp:*' });
+
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
+  // Only the Grimoire key Smtp:Legacy matches; the members of the Smtp JSON value don't.
+  assert.deepEqual(ctx.parse('GITHUB_ENV'), { SMTP__LEGACY: 'plain' });
+});
+
+test('structured: mask-configurations masks the raw JSON and each flattened value', async () => {
+  const ctx = setup({
+    environment: 'structured',
+    structured: 'flatten',
+    configurations: 'AllowedIps\nSmtp',
+    'mask-configurations': 'true',
+  });
+
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 0, ctx.log());
+  const log = ctx.log();
+  assert.ok(log.includes('::add-mask::["10.0.0.1","10.0.0.2"]\n'));
+  assert.ok(log.includes('::add-mask::10.0.0.1\n'));
+  assert.ok(log.includes('::add-mask::10.0.0.2\n'));
+  assert.ok(log.includes('::add-mask::  "Host": "mail.example",\n'));
+  assert.ok(log.includes('::add-mask::mail.example\n'));
+  assert.ok(log.includes('::add-mask::587\n'));
+  assert.doesNotMatch(log, /::add-mask::[{}[\]]\n/);
+
+  const unmasked = setup({ environment: 'structured', structured: 'flatten', configurations: 'AllowedIps' });
+  await run(unmasked.env, unmasked.out, { fetch: createFetch() });
+  assert.doesNotMatch(unmasked.log(), /::add-mask::10\.0\.0\.1/);
+});
+
+test('structured: rejects an unknown mode', async () => {
+  const ctx = setup({ environment: 'structured', structured: 'yes' });
+  assert.equal(await run(ctx.env, ctx.out, { fetch: createFetch() }), 1);
+  assert.match(ctx.log(), /Input "structured" must be raw, flatten or both, got "yes"/);
 });
